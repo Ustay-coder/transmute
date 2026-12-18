@@ -1,0 +1,125 @@
+# MergeGrade measurement workflow, version 3. Added by MergeGrade's setup pull request.
+#
+# On pull requests and on pushes to the default branch, .github/mergegrade/measure.mjs
+# measures test coverage (vitest, jest or node:test; pytest with coverage.py; JUnit with JaCoCo)
+# and runs the type checker (`tsc --noEmit`; pyright; javac through Maven or Gradle). The upload step sends
+# those numbers, never your code, to MergeGrade, signed with this run's GitHub OIDC token,
+# so there is no secret to set up. Every step tolerates failure: this job never fails
+# your CI. Pull requests from forks get no OIDC token and upload nothing.
+name: MergeGrade
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: mergegrade-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ hashFiles('.nvmrc', '.node-version') == '' && '22' || '' }}
+          node-version-file: ${{ hashFiles('.nvmrc') != '' && '.nvmrc' || (hashFiles('.node-version') != '' && '.node-version' || '') }}
+
+      - uses: actions/setup-python@v6
+        continue-on-error: true
+        if: hashFiles('pyproject.toml', 'requirements.txt', 'setup.py', 'setup.cfg', 'Pipfile') != ''
+        with:
+          python-version: ${{ hashFiles('.python-version', 'pyproject.toml') == '' && '3.12' || '' }}
+          python-version-file: ${{ hashFiles('.python-version') != '' && '.python-version' || (hashFiles('pyproject.toml') != '' && 'pyproject.toml' || '') }}
+
+      # Java 21 unless .java-version names another; Maven's or Gradle's downloads are cached.
+      - uses: actions/setup-java@v5
+        continue-on-error: true
+        if: hashFiles('pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts') != ''
+        with:
+          distribution: temurin
+          java-version: ${{ hashFiles('.java-version') == '' && '21' || '' }}
+          java-version-file: ${{ hashFiles('.java-version') != '' && '.java-version' || '' }}
+          cache: ${{ hashFiles('pom.xml') != '' && 'maven' || 'gradle' }}
+
+      - name: Install dependencies
+        id: install
+        if: hashFiles('package.json') != ''
+        continue-on-error: true
+        run: |
+          if [ -f pnpm-lock.yaml ]; then corepack enable && pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then corepack enable && (yarn install --immutable || yarn install --frozen-lockfile)
+          elif [ -f package-lock.json ]; then npm ci
+          else npm install --no-audit --no-fund
+          fi
+
+      # Locales the project's own CI generates (Plone's tests need nl_NL@euro and others).
+      - name: Generate locales
+        if: hashFiles('pyproject.toml', 'requirements.txt', 'setup.py', 'setup.cfg') != ''
+        continue-on-error: true
+        run: |
+          grep -rhoE 'locale-gen( +[A-Za-z0-9_.@-]+)+' .github tox.ini .meta.toml 2>/dev/null | sed -E 's/^locale-gen +//' | tr ' ' '\n' | sort -u | while read -r l; do
+            [ -n "$l" ] && sudo locale-gen "$l"
+          done
+
+      # uv, Poetry and Pipenv install into .venv, which measure.mjs then uses.
+      - name: Install Python dependencies
+        id: pyinstall
+        if: hashFiles('pyproject.toml', 'requirements.txt', 'setup.py', 'setup.cfg', 'Pipfile') != ''
+        continue-on-error: true
+        run: |
+          if [ -f uv.lock ]; then pip install uv && uv sync --all-extras
+          elif [ -f poetry.lock ]; then pipx install poetry && poetry config virtualenvs.in-project true && poetry install --all-extras
+          elif [ -f Pipfile ]; then pip install pipenv && PIPENV_VENV_IN_PROJECT=1 pipenv install --dev
+          else
+            for f in requirements.txt requirements-dev.txt requirements_dev.txt dev-requirements.txt requirements-test.txt requirements_test.txt; do
+              if [ -f "$f" ]; then pip install -r "$f"; fi
+            done
+            # A constraints file the project's tox pins with (Plone's release constraints), without
+            # the project's own pin, which would clash with the checkout.
+            url=$(grep -ohE '(-c|--constraint)[ =]?https?://[^ ]+' tox.ini 2>/dev/null | head -1 | sed -E 's/^(-c|--constraint)[ =]?//')
+            if [ -n "$url" ] && curl -fsSL "$url" -o "$RUNNER_TEMP/constraints.txt"; then
+              name=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['name'])" 2>/dev/null || python setup.py --name 2>/dev/null || true)
+              if [ -n "$name" ]; then grep -viE "^${name}([ =<>!~;]|$)" "$RUNNER_TEMP/constraints.txt" > "$RUNNER_TEMP/c.txt" || true; mv "$RUNNER_TEMP/c.txt" "$RUNNER_TEMP/constraints.txt"; fi
+              export PIP_CONSTRAINT="$RUNNER_TEMP/constraints.txt"
+            fi
+            if [ -f pyproject.toml ] || [ -f setup.py ]; then
+              pip install -e ".[dev,test]" || pip install -e . || echo "::notice::The project is not installable as a package; measuring it as it is."
+            fi
+            # PEP 735 dependency groups (tox's dependency_groups, uv's dev group): pip 25.1+ installs them.
+            if grep -q '^\[dependency-groups\]' pyproject.toml 2>/dev/null; then
+              pip install --quiet --upgrade "pip>=25.1"
+              for g in dev test tests; do pip install --group "$g" 2>/dev/null || true; done
+            fi
+          fi
+
+      - name: Measure coverage and type checks
+        continue-on-error: true
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          PY_INSTALL_OUTCOME: ${{ steps.pyinstall.outcome }}
+        run: node .github/mergegrade/measure.mjs
+
+      - name: Upload to MergeGrade
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -z "$ACTIONS_ID_TOKEN_REQUEST_URL" ] || [ ! -f .mergegrade-result.json ]; then
+            echo "::notice::Nothing to upload (no OIDC token for this run, or no result)."
+            exit 0
+          fi
+          TOKEN=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://app.mergegrade.dev" | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).value')
+          curl -sS --max-time 30 -X POST "https://app.mergegrade.dev/api/measurements" \
+            -H "Authorization: Bearer $TOKEN" -H "content-type: application/json" \
+            --data-binary @.mergegrade-result.json || echo "::warning::MergeGrade upload failed."
